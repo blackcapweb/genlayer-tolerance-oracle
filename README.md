@@ -1,0 +1,100 @@
+# ToleranceOracle
+
+A GenLayer Intelligent Contract for **numeric web feeds that validators agree on within a tolerance**.
+
+Anyone can create a feed that reads one number from a public web page: a price, an exchange rate, a reservoir level, a population figure, a score. Anyone can trigger an update. Other contracts and apps read the latest value, or any past round, from the contract.
+
+Live on GenLayer Studio: [`0x0De5F9922e4710f4D7b372e24C9fFE0CB81CD860`](https://explorer-studio.genlayer.com/address/0x0De5F9922e4710f4D7b372e24C9fFE0CB81CD860). Two feeds read the height of Mount Everest from Wikipedia, one in `regex` mode and one in `llm` mode. Both reached `MAJORITY_AGREE` and store `8848.86`.
+
+## The problem it solves
+
+Reading numbers from the web is the most common thing people try to do with GenLayer, and the hardest to get right:
+
+* **Strict equality breaks.** Two honest validators that render the same page a few seconds apart often see slightly different numbers, such as a price that ticked or a counter that moved. Requiring identical outputs makes honest updates fail.
+* **"Ask an LLM if they're similar" is weak.** It is slow, non-deterministic and can be argued with.
+* **One observation can be wrong.** A broken render, a maintenance page or a malicious leader can push a feed to a nonsense value in one transaction.
+
+ToleranceOracle handles all three in one primitive.
+
+## How consensus is used
+
+`update(feed_id)` runs one non-deterministic block through `gl.vm.run_nondet_unsafe` with a custom validator:
+
+1. **Leader**: renders the page (`gl.nondet.web.render`, text mode) and extracts the number. It returns `{"ok": bool, "value": "<int scaled by 1e8>"}`.
+2. **Each validator** renders the page itself, extracts its own value, and accepts the leader's result only if:
+   * the result has exactly the expected shape (`ok` is a bool, `value` is a string), and
+   * both sides agree on found or not found, and
+   * when found, `|leader - mine| * 10000 <= tolerance_bps * max(|leader|, |mine|)`.
+
+The comparison is plain integer arithmetic. It is deterministic for each validator and cannot be talked around. A forged leader value, a leader that claims "not found" when the number is on the page, or a leader error all lead to disagreement and rotation.
+
+### Two extraction modes, one rule
+
+| Mode | Extraction | When to use |
+|---|---|---|
+| `regex` | First capture group of a pattern over the rendered text. **No LLM at all.** | Pages with stable wording, e.g. `Level:\s*([\d.,]+)\s*%` |
+| `llm` | `gl.nondet.exec_prompt` with a JSON answer. The page is passed JSON-encoded as untrusted data, so it cannot close the data block or pose as instructions. | Pages whose layout moves around |
+
+Both modes return the same observation shape and go through the same tolerance check, so an LLM never decides consensus on its own: validators still have to land within the numeric tolerance.
+
+Numbers are parsed with `Decimal` into fixed-point integers (8 decimals). Thousands separators, currency signs, `%` and the Unicode minus are handled. Values are stored and returned as strings so they survive JSON calldata without precision loss.
+
+## Jump guard (state design)
+
+A move larger than `max_jump_bps` from the last accepted value is **not** accepted on one observation:
+
+```
+accepted value 72  --update sees 35-->  pending_value = 35, value stays 72   ("jump_pending")
+                   --update sees 35.1-> value = 35.1, round + 1              ("jump_confirmed")
+                   --update sees 200--> pending_value = 200 (replaces 35)    ("jump_pending")
+```
+
+A large move needs two independent consensus rounds that agree with each other. Changing a feed's source clears any pending jump, because the evidence came from the old source.
+
+## Contract API
+
+| Method | Kind | Description |
+|---|---|---|
+| `create_feed(feed_id, url, description, mode, pattern, tolerance_bps, max_jump_bps, min_interval_s)` | write | Anyone. The caller becomes the feed owner. Parameters are validated: https only, the regex must compile and have exactly one group, `1 <= tolerance_bps <= 1000`, `max_jump_bps >= tolerance_bps`. |
+| `update_params(...)` | write | Feed owner only. Clears a pending jump. |
+| `update(feed_id)` | write | Anyone, at most once per `min_interval_s`. Returns `accepted`, `jump_pending` or `jump_confirmed`. Reverts if the metric is not on the page. |
+| `get_value(feed_id)` | view | `value`, `decimals`, `round`, `updated_at`, `pending_value` |
+| `get_feed(feed_id)` | view | Full configuration and state |
+| `get_round(feed_id, n)` | view | `{value, at}` for any accepted round |
+
+Example: a 0.5 % tolerance, a 10 % jump guard and at most one update per 10 minutes:
+
+```python
+create_feed("reservoir", "https://example.org/reservoir", "reservoir level in percent",
+            "regex", r"Level:\s*([\d.,]+)\s*%", 50, 1000, 600)
+```
+
+## Tests
+
+30 tests: 24 run the contract in [gltest](https://pypi.org/project/genlayer-test/) direct mode, and 6 cover the pure parsing and tolerance rules.
+
+```bash
+python -m venv .venv && .venv/bin/pip install -r requirements.txt   # Windows: .venv\Scripts\pip
+.venv/bin/python -m pytest tests/ -v
+```
+
+The contract tests cover:
+* parameter validation (8 rejection cases), duplicate feeds, unknown feeds
+* first update, rate limiting, metric missing
+* small move accepted, large move parked then confirmed, an unconfirmed jump replaced by a new one
+* **consensus**: the validator accepts within tolerance, rejects outside tolerance, rejects forged leader values, extra fields, a false "not found" and leader errors (`vm.run_validator`)
+* LLM mode, found and not found
+* owner-only parameter changes, and a pending jump cleared by a source change
+
+`tests/conftest.py` contains small shims so that genlayer-test 0.30 runs the SDK runner this contract pins (`py-genlayer:1jb45…`, the one Studio uses today), including on Windows. They are test-only and do not affect the contract.
+
+## Design notes and limits
+
+* Feeds are public infrastructure. Anyone can pay for an update, and the rate limit protects the feed from spam.
+* `tolerance_bps` should be larger than the source's normal movement between two renders, and smaller than a meaningful change. For slow pages (statistics, levels), 10–50 bps is a good range. For live prices, 50–200 bps.
+* The jump guard trades latency for safety. A real crash needs a second update to show up. Consumers that need the raw latest observation can read `pending_value`.
+* `min_interval_s` uses the transaction's datetime from `gl.message_raw`.
+
+## License
+
+MIT
