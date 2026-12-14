@@ -191,3 +191,56 @@ def test_param_change_clears_pending_jump(direct_vm, oracle):
 def test_unknown_feed(direct_vm, oracle):
     with direct_vm.expect_revert("unknown feed"):
         oracle.get_value("nope")
+
+
+# ------------------------------------------------ decision binding (review fix)
+
+@pytest.fixture
+def edge(direct_vm, direct_deploy):
+    """last value 100, tolerance 100 bps (1 %), jump limit 1000 bps (10 %)."""
+    direct_vm.warp(T0)
+    c = direct_deploy(CONTRACT)
+    c.create_feed("edge", URL, "level", "regex", PATTERN, 100, 1000, 0)
+    set_page(direct_vm, "100")
+    c.update("edge")
+    return c
+
+
+def test_validator_rejects_leader_on_other_side_of_jump_limit(direct_vm, edge):
+    # Steward's case: validator reads 111 (accepted: +9.9 %), leader reports
+    # 112 (+10.7 %: parked). The values are within 1 % of each other, but they
+    # lead to different transitions, so the validator must disagree.
+    set_page(direct_vm, "111")
+    edge.update("edge")             # captures the validator against last = 100
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(112 * 10**8)}) is False
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(111 * 10**8)}) is True
+
+
+def test_validator_rejects_leader_that_would_skip_the_jump_guard(direct_vm, edge):
+    set_page(direct_vm, "112")      # validator would park
+    edge.update("edge")
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(111 * 10**8)}) is False
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(int(112.5 * 10**8))}) is True
+
+
+def test_validator_binds_confirm_vs_replace(direct_vm, edge):
+    set_page(direct_vm, "200")
+    assert edge.update("edge") == "jump_pending"
+    # Pending is 200. Validator reads 201.9 (within 1 % of 200: confirm);
+    # leader 202.1 is within 1 % of the validator but more than 1 % from the
+    # pending value (replace), so the transitions differ.
+    set_page(direct_vm, "201.9")
+    edge.update("edge")             # captured against pending = 200
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(int(202.1 * 10**8))}) is False
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(int(201.5 * 10**8))}) is True
+
+
+def test_update_returns_decision_and_state_matches(direct_vm, edge):
+    set_page(direct_vm, "111")
+    assert edge.update("edge") == "accepted"
+    set_page(direct_vm, "150")
+    assert edge.update("edge") == "jump_pending"
+    set_page(direct_vm, "150.5")
+    assert edge.update("edge") == "jump_confirmed"
+    v = edge.get_value("edge")
+    assert v["value"] == str(int(150.5 * 10**8)) and v["pending_value"] == "" and v["round"] == 3

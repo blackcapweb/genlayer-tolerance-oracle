@@ -77,3 +77,23 @@ def test_observation_agrees_rules():
     assert not m.observation_agrees({"ok": True, "value": "abc"}, ok, 50)
     assert not m.observation_agrees({"ok": "yes", "value": "1"}, ok, 50)
     assert not m.observation_agrees("garbage", ok, 50)
+
+
+def test_decide_transitions():
+    S = 10**8
+    assert m.decide(111 * S, None, None, 100, 1000) == "accepted"          # first round
+    assert m.decide(111 * S, 100 * S, None, 100, 1000) == "accepted"       # +9.9 %
+    assert m.decide(112 * S, 100 * S, None, 100, 1000) == "jump_pending"   # +10.7 %
+    assert m.decide(201 * S, 100 * S, 200 * S, 100, 1000) == "jump_confirmed"
+    assert m.decide(205 * S, 100 * S, 200 * S, 100, 1000) == "jump_pending"
+
+
+def test_agreement_requires_same_decision():
+    S = 10**8
+    mine = {"ok": True, "value": str(111 * S)}
+    leader = {"ok": True, "value": str(112 * S)}
+    assert m.observation_agrees(leader, mine, 100)                        # values agree...
+    assert not m.observation_agrees_on_decision(leader, mine, 100, 1000, 100 * S, None)  # ...decisions do not
+    assert m.observation_agrees_on_decision(mine, mine, 100, 1000, 100 * S, None)
+    nf = {"ok": False, "value": ""}
+    assert m.observation_agrees_on_decision(nf, nf, 100, 1000, 100 * S, None)
