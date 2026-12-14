@@ -22,6 +22,12 @@ Why it is more than "fetch a page and ask an LLM":
   becomes the feed value when a later, independent update confirms it within
   tolerance. One bad render, a page outage or a compromised leader cannot
   move a feed in a single transaction.
+* Decisions are bound, not just values. Each validator computes the state
+  transition (accepted / jump_pending / jump_confirmed) from its own value
+  and from the leader's, against the same pre-update state, and agrees only
+  if both match. Near the jump limit two values within tolerance can fall
+  on different sides of it; such a round fails consensus instead of letting
+  the leader pick the outcome.
 * Rate limit and history. `min_interval_s` stops update spam, and every
   accepted round is kept so consumers can read past values.
 
@@ -128,6 +134,35 @@ def observation_agrees(leader: dict, mine: dict, tolerance_bps: int) -> bool:
     except ValueError:
         return False
     return within_tolerance(a, b, tolerance_bps)
+
+
+def decide(new: int, last: int | None, pending: int | None, tolerance_bps: int, max_jump_bps: int) -> str:
+    """The state transition an observation leads to, from the pre-update state.
+
+    last is None before the first round; pending is None when no jump is
+    parked. Returns "accepted", "jump_pending" or "jump_confirmed".
+    """
+    if last is None or within_tolerance(new, last, max_jump_bps):
+        return "accepted"
+    if pending is not None and within_tolerance(new, pending, tolerance_bps):
+        return "jump_confirmed"
+    return "jump_pending"
+
+
+def observation_agrees_on_decision(
+    leader: dict, mine: dict, tolerance_bps: int, max_jump_bps: int, last: int | None, pending: int | None
+) -> bool:
+    """Validator rule: the values agree within tolerance AND both lead to the
+    same state transition. Tolerance alone is not enough: near the jump
+    limit, two values within tolerance of each other can fall on different
+    sides of it (one accepted, the other parked), so the decision itself is
+    bound across validators."""
+    if not observation_agrees(leader, mine, tolerance_bps):
+        return False
+    if not leader["ok"]:
+        return True
+    a, b = int(leader["value"]), int(mine["value"])
+    return decide(a, last, pending, tolerance_bps, max_jump_bps) == decide(b, last, pending, tolerance_bps, max_jump_bps)
 
 
 def _now_s() -> int:
@@ -241,7 +276,9 @@ class ToleranceOracle(gl.Contract):
 
         # Copy plain values: the nondet closures must not touch storage.
         url, mode, pattern, description = feed.url, feed.mode, feed.pattern, feed.description
-        tolerance_bps = int(feed.tolerance_bps)
+        tolerance_bps, max_jump_bps = int(feed.tolerance_bps), int(feed.max_jump_bps)
+        last = int(feed.value) if int(feed.round) > 0 else None
+        pending = int(feed.pending_value) if feed.pending_value else None
 
         def observe() -> dict:
             text = gl.nondet.web.render(url, mode="text")
@@ -254,25 +291,22 @@ class ToleranceOracle(gl.Contract):
         def validate(leaders_res: gl.vm.Result) -> bool:
             if not isinstance(leaders_res, gl.vm.Return):
                 return False
-            return observation_agrees(leaders_res.calldata, observe(), tolerance_bps)
+            return observation_agrees_on_decision(
+                leaders_res.calldata, observe(), tolerance_bps, max_jump_bps, last, pending
+            )
 
         obs = gl.vm.run_nondet_unsafe(observe, validate)
         if not obs["ok"]:
             raise gl.vm.UserError("[EXPECTED] metric not found on the page")
         new = int(obs["value"])
 
-        if feed.round > 0:
-            last = int(feed.value)
-            if not within_tolerance(new, last, int(feed.max_jump_bps)):
-                if feed.pending_value and within_tolerance(new, int(feed.pending_value), tolerance_bps):
-                    self._accept(feed_id, feed, new, now)
-                    return "jump_confirmed"
-                feed.pending_value = str(new)
-                feed.pending_since = u64(now)
-                return "jump_pending"
-
-        self._accept(feed_id, feed, new, now)
-        return "accepted"
+        decision = decide(new, last, pending, tolerance_bps, max_jump_bps)
+        if decision == "jump_pending":
+            feed.pending_value = str(new)
+            feed.pending_since = u64(now)
+        else:
+            self._accept(feed_id, feed, new, now)
+        return decision
 
     # ----------------------------------------------------------------- views
 
