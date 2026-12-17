@@ -27,7 +27,10 @@ Why it is more than "fetch a page and ask an LLM":
   and from the leader's, against the same pre-update state, and agrees only
   if both match. Near the jump limit two values within tolerance can fall
   on different sides of it; such a round fails consensus instead of letting
-  the leader pick the outcome.
+  the leader pick the outcome. A parked jump is the baseline the next update
+  is confirmed against, so for `jump_pending` validators must observe
+  exactly the value the leader parks (tolerance does not apply); otherwise
+  the round fails and the jump is simply observed again later.
 * Rate limit and history. `min_interval_s` stops update spam, and every
   accepted round is kept so consumers can read past values.
 
@@ -162,7 +165,16 @@ def observation_agrees_on_decision(
     if not leader["ok"]:
         return True
     a, b = int(leader["value"]), int(mine["value"])
-    return decide(a, last, pending, tolerance_bps, max_jump_bps) == decide(b, last, pending, tolerance_bps, max_jump_bps)
+    da = decide(a, last, pending, tolerance_bps, max_jump_bps)
+    if da != decide(b, last, pending, tolerance_bps, max_jump_bps):
+        return False
+    # A parked jump becomes the baseline the next update is confirmed
+    # against, so its exact value is state, not a reading: within tolerance,
+    # 120 and 121 would confirm (or not) a later 122 differently. Validators
+    # must observe exactly the value the leader parks.
+    if da == "jump_pending":
+        return a == b
+    return True
 
 
 def _now_s() -> int:
