@@ -220,7 +220,29 @@ def test_validator_rejects_leader_that_would_skip_the_jump_guard(direct_vm, edge
     set_page(direct_vm, "112")      # validator would park
     edge.update("edge")
     assert direct_vm.run_validator(leader_result={"ok": True, "value": str(111 * 10**8)}) is False
-    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(int(112.5 * 10**8))}) is True
+    # Both would park, but a parked value must match exactly (it is the next baseline).
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(int(112.5 * 10**8))}) is False
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(112 * 10**8)}) is True
+
+
+def test_validator_requires_exact_parked_value(direct_vm, edge):
+    # Steward's case: last 100, 1 % tolerance, 10 % jump limit. The validator
+    # reads 120; a leader parking 121 would make a later 122 confirm, while
+    # parking 120 would leave 122 pending. Only the exact value is accepted.
+    set_page(direct_vm, "120")
+    assert edge.update("edge") == "jump_pending"
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(121 * 10**8)}) is False
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(120 * 10**8)}) is True
+    assert edge.get_value("edge")["pending_value"] == str(120 * 10**8)
+    set_page(direct_vm, "122")      # 122 is 1.67 % from the parked 120: not a confirmation
+    assert edge.update("edge") == "jump_pending"
+    assert edge.get_value("edge")["value"] == str(100 * 10**8)
+
+
+def test_tolerance_still_applies_outside_parking(direct_vm, edge):
+    set_page(direct_vm, "105")      # accepted (+5 %): tolerance applies as before
+    edge.update("edge")
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(int(105.5 * 10**8))}) is True
 
 
 def test_validator_binds_confirm_vs_replace(direct_vm, edge):

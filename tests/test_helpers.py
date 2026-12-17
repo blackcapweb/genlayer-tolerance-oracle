@@ -97,3 +97,14 @@ def test_agreement_requires_same_decision():
     assert m.observation_agrees_on_decision(mine, mine, 100, 1000, 100 * S, None)
     nf = {"ok": False, "value": ""}
     assert m.observation_agrees_on_decision(nf, nf, 100, 1000, 100 * S, None)
+
+
+def test_parked_value_must_match_exactly():
+    S = 10**8
+    v = lambda x: {"ok": True, "value": str(int(x * S))}
+    # last 100, tol 1 %, jump 10 %: both 120 and 121 park, but only equal values agree.
+    assert not m.observation_agrees_on_decision(v(121), v(120), 100, 1000, 100 * S, None)
+    assert m.observation_agrees_on_decision(v(120), v(120), 100, 1000, 100 * S, None)
+    # Accepted and confirmed transitions keep the tolerance.
+    assert m.observation_agrees_on_decision(v(105.5), v(105), 100, 1000, 100 * S, None)
+    assert m.observation_agrees_on_decision(v(120.5), v(120), 100, 1000, 100 * S, 120 * S)
