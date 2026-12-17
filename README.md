@@ -4,7 +4,7 @@ A GenLayer Intelligent Contract for **numeric web feeds that validators agree on
 
 Anyone can create a feed that reads one number from a public web page: a price, an exchange rate, a reservoir level, a population figure, a score. Anyone can trigger an update. Other contracts and apps read the latest value, or any past round, from the contract.
 
-Live on GenLayer Studio: [`0x936880Cd2B53B3Ba5D9962AB52D48E955c9d4a55`](https://explorer-studio.genlayer.com/address/0x936880Cd2B53B3Ba5D9962AB52D48E955c9d4a55). Two feeds read the height of Mount Everest from Wikipedia, one in `regex` mode and one in `llm` mode. All transactions (deploy, two `create_feed`, three `update`) reached `MAJORITY_AGREE`; both feeds store `8848.86`.
+Live on GenLayer Studio: [`0xABb050B5f3E2399B7BBFA04678933fF866E4B490`](https://explorer-studio.genlayer.com/address/0xABb050B5f3E2399B7BBFA04678933fF866E4B490). Two feeds read the height of Mount Everest from Wikipedia, one in `regex` mode and one in `llm` mode. All transactions (deploy, two `create_feed`, three `update`) reached `MAJORITY_AGREE`; both feeds store `8848.86`.
 
 ## The problem it solves
 
@@ -26,8 +26,11 @@ ToleranceOracle handles all three in one primitive.
    * both sides agree on found or not found, and
    * when found, `|leader - mine| * 10000 <= tolerance_bps * max(|leader|, |mine|)`, and
    * **both values lead to the same state transition.** The validator runs `decide()` on the leader's value and on its own, against the same pre-update state (last value, parked value), and requires the same result: `accepted`, `jump_pending` or `jump_confirmed`.
+   * **a parked value matches exactly.** When the transition is `jump_pending`, the leader's value becomes the baseline that the next update is confirmed against, so it is state, not a reading: the validator must have observed exactly the same value. Tolerance does not apply there. If the values differ the round fails and the jump is simply observed again by a later update.
 
-Why the last rule matters: tolerance alone does not bind the outcome. With the last value at 100, tolerance 100 bps and jump limit 1000 bps, a validator reading 111 (+9.9 %, accepted) would also accept a leader reporting 112 (within 1 % of 111), yet 112 is +10.7 % and would be parked. Binding the decision makes such a round fail consensus instead of letting the leader choose between "accept" and "park". The same applies to confirming versus replacing a parked jump. The contract applies the agreed leader value with the same `decide()` function, so what validators checked is exactly what is written.
+Why the last rule matters: tolerance alone does not bind the outcome. With the last value at 100, tolerance 100 bps and jump limit 1000 bps, a validator reading 111 (+9.9 %, accepted) would also accept a leader reporting 112 (within 1 % of 111), yet 112 is +10.7 % and would be parked. Binding the decision makes such a round fail consensus instead of letting the leader choose between "accept" and "park". The same applies to confirming versus replacing a parked jump.
+
+Binding the decision is still not enough for parking. With the last value at 100, 1 % tolerance and a 10 % jump limit, a validator reading 120 would accept a leader parking either 120 or 121 (same decision, within 1 %). The next update reads 122: against a parked 121 it confirms (122 is within 1 %) and becomes the feed value; against a parked 120 it does not (1.67 %) and stays pending. The leader would be choosing the future. Requiring the exact parked value removes that choice. The contract applies the agreed leader value with the same `decide()` function, so what validators checked is exactly what is written.
 
 The comparison is plain integer arithmetic. It is deterministic for each validator and cannot be talked around. A forged leader value, a leader that claims "not found" when the number is on the page, or a leader error all lead to disagreement and rotation.
 
@@ -74,7 +77,7 @@ create_feed("reservoir", "https://example.org/reservoir", "reservoir level in pe
 
 ## Tests
 
-36 tests: 28 run the contract in [gltest](https://pypi.org/project/genlayer-test/) direct mode, and 8 cover the pure parsing, tolerance and decision rules.
+39 tests: 30 run the contract in [gltest](https://pypi.org/project/genlayer-test/) direct mode, and 9 cover the pure parsing, tolerance and decision rules.
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt   # Windows: .venv\Scripts\pip
@@ -85,7 +88,7 @@ The contract tests cover:
 * parameter validation (8 rejection cases), duplicate feeds, unknown feeds
 * first update, rate limiting, metric missing
 * small move accepted, large move parked then confirmed, an unconfirmed jump replaced by a new one
-* **consensus**: the validator accepts within tolerance, rejects outside tolerance, rejects forged leader values, extra fields, a false "not found" and leader errors, and rejects a leader whose value is within tolerance but on the other side of the jump limit or of the confirm/replace line (`vm.run_validator`)
+* **consensus**: the validator accepts within tolerance, rejects outside tolerance, rejects forged leader values, extra fields, a false "not found" and leader errors, and rejects a leader whose value is within tolerance but on the other side of the jump limit or of the confirm/replace line, or that parks a value other than the one the validator observed (the 120 / 121 / 122 case above), while tolerance still applies to accepted values (`vm.run_validator`)
 * LLM mode, found and not found
 * owner-only parameter changes, and a pending jump cleared by a source change
 
