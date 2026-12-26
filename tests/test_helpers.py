@@ -44,6 +44,17 @@ def test_parse_scaled_formats():
     assert m.parse_scaled(None) is None
 
 
+def test_parse_scaled_refuses_other_notations():
+    # Each of these used to read as a number that is wrong by orders of magnitude.
+    for bad in ("0,85", "1.234,56", "1.234.567", "1.5e10", "2E6", "1,2345", "12,34"):
+        assert m.parse_scaled(bad) is None, bad
+    assert m.parse_scaled("42 17") == 42 * S               # two numbers, not 4217
+    assert m.parse_scaled("12, 2026") == 12 * S
+    assert m.parse_scaled("1,234,567.5") == 12345675 * 10**7
+    assert m.parse_scaled("1\u00a0234") == 1234 * S
+    assert m.parse_scaled("$1,234.") == 1234 * S
+    assert m.parse_scaled("5 EUR") == 5 * S
+
 def test_within_tolerance():
     assert m.within_tolerance(100, 100, 1)
     assert m.within_tolerance(10_000, 10_050, 50)       # 0.4975 % of the larger

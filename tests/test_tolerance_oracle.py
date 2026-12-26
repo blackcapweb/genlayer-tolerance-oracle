@@ -10,6 +10,7 @@ PATTERN = r"Level:\s*([\d.,]+)\s*%"
 T0 = "2026-12-10T12:00:00Z"
 T1 = "2026-12-10T13:00:00Z"
 T2 = "2026-12-10T14:00:00Z"
+T3 = "2026-12-10T15:00:00Z"
 
 
 def page(level: str) -> dict:
@@ -80,6 +81,19 @@ def test_rate_limit(direct_vm, oracle):
     assert oracle.update("reservoir") == "accepted"
 
 
+def test_jump_cannot_be_confirmed_before_the_interval(direct_vm, oracle):
+    set_page(direct_vm, "70")
+    oracle.update("reservoir")
+    direct_vm.warp(T1)
+    set_page(direct_vm, "35")          # bad render: parked
+    assert oracle.update("reservoir") == "jump_pending"
+    direct_vm.warp("2026-12-10T13:00:05Z")   # same bad render five seconds later
+    with direct_vm.expect_revert("too soon"):
+        oracle.update("reservoir")
+    assert oracle.get_value("reservoir")["value"] == str(70 * 10**8)
+    direct_vm.warp("2026-12-10T13:10:00Z")   # min_interval_s = 600 has passed
+    assert oracle.update("reservoir") == "jump_confirmed"
+
 def test_metric_missing_reverts(direct_vm, oracle):
     direct_vm.mock_web(r"example\.org/reservoir", {"method": "GET", "status": 200, "body": "maintenance"})
     with direct_vm.expect_revert("not found"):
@@ -100,6 +114,7 @@ def test_small_move_accepted_large_move_parked_then_confirmed(direct_vm, oracle)
     v = oracle.get_value("reservoir")
     assert v["value"] == str(72 * 10**8) and v["pending_value"] == str(35 * 10**8)
 
+    direct_vm.warp(T3)
     set_page(direct_vm, "35.1")        # independent confirmation within tolerance
     assert oracle.update("reservoir") == "jump_confirmed"
     v = oracle.get_value("reservoir")
@@ -112,6 +127,7 @@ def test_unconfirmed_jump_is_replaced(direct_vm, oracle):
     direct_vm.warp(T1)
     set_page(direct_vm, "10")
     assert oracle.update("reservoir") == "jump_pending"
+    direct_vm.warp(T2)
     set_page(direct_vm, "200")         # disagrees with the parked jump
     assert oracle.update("reservoir") == "jump_pending"
     assert oracle.get_value("reservoir")["pending_value"] == str(200 * 10**8)
