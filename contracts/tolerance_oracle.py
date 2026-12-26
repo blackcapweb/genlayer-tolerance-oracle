@@ -31,8 +31,10 @@ Why it is more than "fetch a page and ask an LLM":
   is confirmed against, so for `jump_pending` validators must observe
   exactly the value the leader parks (tolerance does not apply); otherwise
   the round fails and the jump is simply observed again later.
-* Rate limit and history. `min_interval_s` stops update spam, and every
-  accepted round is kept so consumers can read past values.
+* Rate limit and history. `min_interval_s` stops update spam. It counts from
+  the last accepted round and from the last parked jump, so a jump cannot be
+  confirmed seconds later from the same bad render. Every accepted round is
+  kept so consumers can read past values.
 
 Values are fixed-point integers with 8 decimals (SCALE = 10**8), returned as
 strings so they survive JSON calldata without precision loss.
@@ -54,7 +56,14 @@ MAX_PATTERN = 300
 MAX_DESCRIPTION = 300
 MODES = ("regex", "llm")
 
-_NUMBER_RE = re.compile(r"[-+]?\d[\d,_ ]*(?:\.\d+)?|[-+]?\.\d+")
+# Where a number starts, and what a number may look like from there: an
+# integer part (plain, or grouped by one separator in threes), a "." decimal
+# part, and nothing after it that would change its size (",85", ".56", "e10").
+_NUMBER_START_RE = re.compile(r"[-+]?\.?\d")
+_NUMBER_RE = re.compile(
+    r"[-+]?(?:(?:\d{1,3}(?P<sep>[,_ \u00a0\u202f])\d{3}(?:(?P=sep)\d{3})*|\d+)(?:\.\d+)?|\.\d+)"
+    r"(?!\d|[.,_]\d|[eE][-+]?\d)"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -64,8 +73,10 @@ _NUMBER_RE = re.compile(r"[-+]?\d[\d,_ ]*(?:\.\d+)?|[-+]?\.\d+")
 def parse_scaled(raw) -> int | None:
     """Turn '1,234.56', '$ 42', '-0.5%' or 17 into an int scaled by 10**8.
 
-    Returns None when no number can be read. Thousands separators (comma,
-    underscore, space) are dropped; the first number in the string wins.
+    The first number in the string wins. Thousands separators (comma,
+    underscore, space) are dropped only when they really group digits in
+    threes. A number in another notation ("0,85", "1.234,56", "1.5e10")
+    returns None instead of a value that is wrong by orders of magnitude.
     """
     if isinstance(raw, bool):
         return None
@@ -74,10 +85,11 @@ def parse_scaled(raw) -> int | None:
     if not isinstance(raw, str):
         return None
     text = raw.replace("−", "-")  # unicode minus
-    m = _NUMBER_RE.search(text)
+    first = _NUMBER_START_RE.search(text)
+    m = _NUMBER_RE.match(text, first.start()) if first else None
     if not m:
         return None
-    token = m.group(0).replace(",", "").replace("_", "").replace(" ", "")
+    token = re.sub(r"[,_ \u00a0\u202f]", "", m.group(0))
     try:
         d = Decimal(token)
     except InvalidOperation:
@@ -283,7 +295,10 @@ class ToleranceOracle(gl.Contract):
         """
         feed = self._feed(feed_id)
         now = _now_s()
-        if feed.round > 0 and now < int(feed.updated_at) + int(feed.min_interval_s):
+        # A parked jump counts too: its confirmation must be a later look at
+        # the page, not a second transaction sent right behind the first.
+        last_change = max(int(feed.updated_at), int(feed.pending_since))
+        if last_change > 0 and now < last_change + int(feed.min_interval_s):
             raise gl.vm.UserError("[EXPECTED] too soon, min_interval_s not elapsed")
 
         # Copy plain values: the nondet closures must not touch storage.
