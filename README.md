@@ -4,7 +4,7 @@ A GenLayer Intelligent Contract for **numeric web feeds that validators agree on
 
 Anyone can create a feed that reads one number from a public web page: a price, an exchange rate, a reservoir level, a population figure, a score. Anyone can trigger an update. Other contracts and apps read the latest value, or any past round, from the contract.
 
-Live on GenLayer Studio: [`0xABb050B5f3E2399B7BBFA04678933fF866E4B490`](https://explorer-studio.genlayer.com/address/0xABb050B5f3E2399B7BBFA04678933fF866E4B490). Two feeds read the height of Mount Everest from Wikipedia, one in `regex` mode and one in `llm` mode. All transactions (deploy, two `create_feed`, three `update`) reached `MAJORITY_AGREE`; both feeds store `8848.86`.
+Live on GenLayer Studio: [`0x250414DEF4951C56C1705985A2F497682b8Eefc8`](https://explorer-studio.genlayer.com/address/0x250414DEF4951C56C1705985A2F497682b8Eefc8). Two feeds read the height of Mount Everest from Wikipedia, one in `regex` mode and one in `llm` mode. All transactions (deploy, two `create_feed`, three `update`) reached `MAJORITY_AGREE`; both feeds store `8848.86`.
 
 ## The problem it solves
 
@@ -43,7 +43,7 @@ The comparison is plain integer arithmetic. It is deterministic for each validat
 
 Both modes return the same observation shape and go through the same tolerance check, so an LLM never decides consensus on its own: validators still have to land within the numeric tolerance.
 
-Numbers are parsed with `Decimal` into fixed-point integers (8 decimals). Thousands separators, currency signs, `%` and the Unicode minus are handled. Values are stored and returned as strings so they survive JSON calldata without precision loss.
+Numbers are parsed with `Decimal` into fixed-point integers (8 decimals). Currency signs, `%`, the Unicode minus and thousands separators that group digits in threes are handled. Other notations (`0,85`, `1.234,56`, `1.5e10`) count as "not found" instead of being read as a number that is wrong by orders of magnitude. Values are stored and returned as strings so they survive JSON calldata without precision loss.
 
 ## Jump guard (state design)
 
@@ -55,7 +55,7 @@ accepted value 72  --update sees 35-->  pending_value = 35, value stays 72   ("j
                    --update sees 200--> pending_value = 200 (replaces 35)    ("jump_pending")
 ```
 
-A large move needs two independent consensus rounds that agree with each other. Changing a feed's source clears any pending jump, because the evidence came from the old source.
+A large move needs two independent consensus rounds that agree with each other, at least `min_interval_s` apart: the rate limit counts from the last parked jump as well as from the last accepted round, so a second transaction sent right behind the first cannot confirm the same bad render. For a feed with a jump guard, set `min_interval_s` above 0. Changing a feed's source clears any pending jump, because the evidence came from the old source.
 
 ## Contract API
 
@@ -63,7 +63,7 @@ A large move needs two independent consensus rounds that agree with each other. 
 |---|---|---|
 | `create_feed(feed_id, url, description, mode, pattern, tolerance_bps, max_jump_bps, min_interval_s)` | write | Anyone. The caller becomes the feed owner. Parameters are validated: https only, the regex must compile and have exactly one group, `1 <= tolerance_bps <= 1000`, `max_jump_bps >= tolerance_bps`. |
 | `update_params(...)` | write | Feed owner only. Clears a pending jump. |
-| `update(feed_id)` | write | Anyone, at most once per `min_interval_s`. Returns `accepted`, `jump_pending` or `jump_confirmed`. Reverts if the metric is not on the page. |
+| `update(feed_id)` | write | Anyone, at most once per `min_interval_s` (counted from the last accepted round or parked jump). Returns `accepted`, `jump_pending` or `jump_confirmed`. Reverts if the metric is not on the page. |
 | `get_value(feed_id)` | view | `value`, `decimals`, `round`, `updated_at`, `pending_value` |
 | `get_feed(feed_id)` | view | Full configuration and state |
 | `get_round(feed_id, n)` | view | `{value, at}` for any accepted round |
@@ -77,7 +77,7 @@ create_feed("reservoir", "https://example.org/reservoir", "reservoir level in pe
 
 ## Tests
 
-39 tests: 30 run the contract in [gltest](https://pypi.org/project/genlayer-test/) direct mode, and 9 cover the pure parsing, tolerance and decision rules.
+41 tests: 31 run the contract in [gltest](https://pypi.org/project/genlayer-test/) direct mode, and 10 cover the pure parsing, tolerance and decision rules.
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt   # Windows: .venv\Scripts\pip
@@ -87,7 +87,7 @@ python -m venv .venv && .venv/bin/pip install -r requirements.txt   # Windows: .
 The contract tests cover:
 * parameter validation (8 rejection cases), duplicate feeds, unknown feeds
 * first update, rate limiting, metric missing
-* small move accepted, large move parked then confirmed, an unconfirmed jump replaced by a new one
+* small move accepted, large move parked then confirmed, an unconfirmed jump replaced by a new one, a jump that cannot be confirmed before the interval has passed
 * **consensus**: the validator accepts within tolerance, rejects outside tolerance, rejects forged leader values, extra fields, a false "not found" and leader errors, and rejects a leader whose value is within tolerance but on the other side of the jump limit or of the confirm/replace line, or that parks a value other than the one the validator observed (the 120 / 121 / 122 case above), while tolerance still applies to accepted values (`vm.run_validator`)
 * LLM mode, found and not found
 * owner-only parameter changes, and a pending jump cleared by a source change
