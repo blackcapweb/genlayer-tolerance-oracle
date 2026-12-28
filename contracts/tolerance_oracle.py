@@ -17,7 +17,7 @@ Why it is more than "fetch a page and ask an LLM":
   at all: the first capture group of a pattern over the rendered text) or
   `llm` mode for pages whose layout moves around. Both modes go through the
   same tolerance check.
-* Jump guard. A move larger than `max_jump_bps` from the last accepted value
+* Jump guard. A move larger than `max_jump_bps` from the feed's baseline
   is not accepted on one observation. It is parked as `pending` and only
   becomes the feed value when a later, independent update confirms it within
   tolerance. One bad render, a page outage or a compromised leader cannot
@@ -31,6 +31,14 @@ Why it is more than "fetch a page and ask an LLM":
   is confirmed against, so for `jump_pending` validators must observe
   exactly the value the leader parks (tolerance does not apply); otherwise
   the round fails and the jump is simply observed again later.
+* The baseline is agreed exactly. Validators accept the leader's reading
+  within tolerance, so the leader has some freedom in the published value.
+  That freedom must not reach the next round: with a 10% jump limit, 112 is a
+  jump from 100 but not from 101. So the jump guard never measures from the
+  published value. It measures from `baseline`, the reading rounded to a grid
+  at most twice as wide as the tolerance, and a validator agrees only if its own
+  reading gives the same baseline as the leader's, digit for digit. Whichever
+  reading was published, the next update starts from the same state.
 * Rate limit and history. `min_interval_s` stops update spam. It counts from
   the last accepted round and from the last parked jump, so a jump cannot be
   confirmed seconds later from the same bad render. Every accepted round is
@@ -151,10 +159,23 @@ def observation_agrees(leader: dict, mine: dict, tolerance_bps: int) -> bool:
     return within_tolerance(a, b, tolerance_bps)
 
 
+def baseline_of(value: int, tolerance_bps: int) -> int:
+    """The reading as the jump guard remembers it: rounded, half away from
+    zero, to a grid. The step is the largest of 1, 2 or 5 times a power of ten
+    that is at most twice the tolerance, so a reading is always within the
+    tolerance of its own baseline."""
+    size = abs(value)
+    widest = max(1, size * 2 * tolerance_bps // 10_000)
+    power = 10 ** (len(str(widest)) - 1)
+    step = max(m * power for m in (1, 2, 5) if m * power <= widest)
+    mark = (size + step // 2) // step * step
+    return mark if value >= 0 else -mark
+
+
 def decide(new: int, last: int | None, pending: int | None, tolerance_bps: int, max_jump_bps: int) -> str:
     """The state transition an observation leads to, from the pre-update state.
 
-    last is None before the first round; pending is None when no jump is
+    last is the stored baseline, None before the first round; pending is None when no jump is
     parked. Returns "accepted", "jump_pending" or "jump_confirmed".
     """
     if last is None or within_tolerance(new, last, max_jump_bps):
@@ -168,7 +189,7 @@ def observation_agrees_on_decision(
     leader: dict, mine: dict, tolerance_bps: int, max_jump_bps: int, last: int | None, pending: int | None
 ) -> bool:
     """Validator rule: the values agree within tolerance AND both lead to the
-    same state transition. Tolerance alone is not enough: near the jump
+    same state transition and the same next baseline. Tolerance alone is not enough: near the jump
     limit, two values within tolerance of each other can fall on different
     sides of it (one accepted, the other parked), so the decision itself is
     bound across validators."""
@@ -186,7 +207,9 @@ def observation_agrees_on_decision(
     # must observe exactly the value the leader parks.
     if da == "jump_pending":
         return a == b
-    return True
+    # An accepted reading sets the baseline of the next jump check. That is
+    # state too, so both readings must lead to exactly the same baseline.
+    return baseline_of(a, tolerance_bps) == baseline_of(b, tolerance_bps)
 
 
 def _now_s() -> int:
@@ -214,6 +237,7 @@ class Feed:
     updated_at: u64     # unix seconds of the last accepted round
     pending_value: str  # parked jump waiting for confirmation, "" if none
     pending_since: u64
+    baseline: str       # where the next jump is measured from, "" before first round
 
 
 class ToleranceOracle(gl.Contract):
@@ -256,6 +280,7 @@ class ToleranceOracle(gl.Contract):
             updated_at=u64(0),
             pending_value="",
             pending_since=u64(0),
+            baseline="",
         )
 
     @gl.public.write
@@ -304,7 +329,7 @@ class ToleranceOracle(gl.Contract):
         # Copy plain values: the nondet closures must not touch storage.
         url, mode, pattern, description = feed.url, feed.mode, feed.pattern, feed.description
         tolerance_bps, max_jump_bps = int(feed.tolerance_bps), int(feed.max_jump_bps)
-        last = int(feed.value) if int(feed.round) > 0 else None
+        last = int(feed.baseline) if feed.baseline else None
         pending = int(feed.pending_value) if feed.pending_value else None
 
         def observe() -> dict:
@@ -366,6 +391,7 @@ class ToleranceOracle(gl.Contract):
             "updated_at": int(feed.updated_at),
             "pending_value": feed.pending_value,
             "pending_since": int(feed.pending_since),
+            "baseline": feed.baseline,
         }
 
     @gl.public.view
@@ -385,6 +411,7 @@ class ToleranceOracle(gl.Contract):
 
     def _accept(self, feed_id: str, feed: Feed, new: int, now: int) -> None:
         feed.value = str(new)
+        feed.baseline = str(baseline_of(new, int(feed.tolerance_bps)))
         feed.round = u64(int(feed.round) + 1)
         feed.updated_at = u64(now)
         feed.pending_value = ""

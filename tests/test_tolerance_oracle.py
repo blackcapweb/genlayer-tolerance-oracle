@@ -139,8 +139,10 @@ def test_unconfirmed_jump_is_replaced(direct_vm, oracle):
 def test_validator_accepts_within_tolerance(direct_vm, oracle):
     set_page(direct_vm, "70.00")
     oracle.update("reservoir")
-    set_page(direct_vm, "70.30")       # validator sees +0.43 %, tolerance 0.5 %
+    set_page(direct_vm, "70.20")       # validator sees +0.29 %, tolerance 0.5 %, same baseline 70
     assert direct_vm.run_validator() is True
+    set_page(direct_vm, "70.30")       # within tolerance, but its baseline would be 70.5
+    assert direct_vm.run_validator() is False
 
 
 def test_validator_rejects_outside_tolerance(direct_vm, oracle):
@@ -282,3 +284,39 @@ def test_update_returns_decision_and_state_matches(direct_vm, edge):
     assert edge.update("edge") == "jump_confirmed"
     v = edge.get_value("edge")
     assert v["value"] == str(int(150.5 * 10**8)) and v["pending_value"] == "" and v["round"] == 3
+
+
+# The baseline of the next jump check is agreed exactly.
+
+@pytest.fixture
+def one_percent(direct_vm, direct_deploy):
+    direct_vm.warp(T0)
+    c = direct_deploy(CONTRACT)
+    c.create_feed("f", URL, "reservoir level in percent", "regex", PATTERN, 100, 1000, 0)
+    return c
+
+
+def test_leader_cannot_shift_the_next_baseline(direct_vm, one_percent):
+    set_page(direct_vm, "100")
+    one_percent.update("f")
+    # 101 is within the 1 % tolerance of 100, but 112 is a jump from 100 and not from 101.
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(101 * 10**8)}) is False
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(100 * 10**8)}) is True
+
+
+def test_published_reading_does_not_decide_the_next_round(direct_vm, one_percent):
+    set_page(direct_vm, "100.9")       # a reading validators at 100 accept
+    one_percent.update("f")
+    assert one_percent.get_feed("f")["baseline"] == str(100 * 10**8)
+    direct_vm.warp(T1)
+    set_page(direct_vm, "111.8")       # within 10 % of 100.9, a jump from the baseline 100
+    assert one_percent.update("f") == "jump_pending"
+
+
+def test_confirmed_jump_sets_an_agreed_baseline(direct_vm, one_percent):
+    for t, level in ((T0, "100"), (T1, "150"), (T2, "150")):
+        direct_vm.warp(t)
+        set_page(direct_vm, level)
+        one_percent.update("f")
+    assert one_percent.get_feed("f")["baseline"] == str(150 * 10**8)
+    assert direct_vm.run_validator(leader_result={"ok": True, "value": str(int(151.4 * 10**8))}) is False

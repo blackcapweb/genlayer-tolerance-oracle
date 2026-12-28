@@ -4,7 +4,7 @@ A GenLayer Intelligent Contract for **numeric web feeds that validators agree on
 
 Anyone can create a feed that reads one number from a public web page: a price, an exchange rate, a reservoir level, a population figure, a score. Anyone can trigger an update. Other contracts and apps read the latest value, or any past round, from the contract.
 
-Live on GenLayer Studio: [`0x250414DEF4951C56C1705985A2F497682b8Eefc8`](https://explorer-studio.genlayer.com/address/0x250414DEF4951C56C1705985A2F497682b8Eefc8). Two feeds read the height of Mount Everest from Wikipedia, one in `regex` mode and one in `llm` mode. All transactions (deploy, two `create_feed`, three `update`) reached `MAJORITY_AGREE`; both feeds store `8848.86`.
+Live on GenLayer Studio: [`0x6Cb429987e39b3C84b6965c07caecbd033f95018`](https://explorer-studio.genlayer.com/address/0x6Cb429987e39b3C84b6965c07caecbd033f95018). Two feeds read the height of Mount Everest from Wikipedia, one in `regex` mode and one in `llm` mode. All transactions (deploy, two `create_feed`, three `update`) reached `MAJORITY_AGREE`; both feeds store `8848.86` with baseline `8850`.
 
 ## The problem it solves
 
@@ -25,12 +25,14 @@ ToleranceOracle handles all three in one primitive.
    * the result has exactly the expected shape (`ok` is a bool, `value` is a string), and
    * both sides agree on found or not found, and
    * when found, `|leader - mine| * 10000 <= tolerance_bps * max(|leader|, |mine|)`, and
-   * **both values lead to the same state transition.** The validator runs `decide()` on the leader's value and on its own, against the same pre-update state (last value, parked value), and requires the same result: `accepted`, `jump_pending` or `jump_confirmed`.
+   * **both values lead to the same state transition.** The validator runs `decide()` on the leader's value and on its own, against the same pre-update state (baseline, parked value), and requires the same result: `accepted`, `jump_pending` or `jump_confirmed`.
    * **a parked value matches exactly.** When the transition is `jump_pending`, the leader's value becomes the baseline that the next update is confirmed against, so it is state, not a reading: the validator must have observed exactly the same value. Tolerance does not apply there. If the values differ the round fails and the jump is simply observed again by a later update.
 
 Why the last rule matters: tolerance alone does not bind the outcome. With the last value at 100, tolerance 100 bps and jump limit 1000 bps, a validator reading 111 (+9.9 %, accepted) would also accept a leader reporting 112 (within 1 % of 111), yet 112 is +10.7 % and would be parked. Binding the decision makes such a round fail consensus instead of letting the leader choose between "accept" and "park". The same applies to confirming versus replacing a parked jump.
 
 Binding the decision is still not enough for parking. With the last value at 100, 1 % tolerance and a 10 % jump limit, a validator reading 120 would accept a leader parking either 120 or 121 (same decision, within 1 %). The next update reads 122: against a parked 121 it confirms (122 is within 1 %) and becomes the feed value; against a parked 120 it does not (1.67 %) and stays pending. The leader would be choosing the future. Requiring the exact parked value removes that choice. The contract applies the agreed leader value with the same `decide()` function, so what validators checked is exactly what is written.
+
+Accepted values had the same gap one step later. With 1 % tolerance and a 10 % jump limit, validators reading 100 accept 100 or 101. If the next jump were measured from that published value, a unanimous 112 would be parked after 100 and published after 101. So the jump guard measures from a separate `baseline`: the reading rounded to a grid step (1, 2 or 5 times a power of ten, at most twice the tolerance). A validator agrees only if its own reading gives **exactly the same baseline**. In the example 101 is refused, because its baseline is 102, not 100. The cost is liveness, not safety: two honest readings on different sides of a grid line fail the round, and the update is tried again.
 
 The comparison is plain integer arithmetic. It is deterministic for each validator and cannot be talked around. A forged leader value, a leader that claims "not found" when the number is on the page, or a leader error all lead to disagreement and rotation.
 
@@ -47,7 +49,7 @@ Numbers are parsed with `Decimal` into fixed-point integers (8 decimals). Curren
 
 ## Jump guard (state design)
 
-A move larger than `max_jump_bps` from the last accepted value is **not** accepted on one observation:
+A move larger than `max_jump_bps` from the feed's baseline is **not** accepted on one observation:
 
 ```
 accepted value 72  --update sees 35-->  pending_value = 35, value stays 72   ("jump_pending")
@@ -77,7 +79,7 @@ create_feed("reservoir", "https://example.org/reservoir", "reservoir level in pe
 
 ## Tests
 
-41 tests: 31 run the contract in [gltest](https://pypi.org/project/genlayer-test/) direct mode, and 10 cover the pure parsing, tolerance and decision rules.
+44 tests: 34 run the contract in [gltest](https://pypi.org/project/genlayer-test/) direct mode, and 10 cover the pure parsing, tolerance and decision rules.
 
 ```bash
 python -m venv .venv && .venv/bin/pip install -r requirements.txt   # Windows: .venv\Scripts\pip
@@ -89,6 +91,7 @@ The contract tests cover:
 * first update, rate limiting, metric missing
 * small move accepted, large move parked then confirmed, an unconfirmed jump replaced by a new one, a jump that cannot be confirmed before the interval has passed
 * **consensus**: the validator accepts within tolerance, rejects outside tolerance, rejects forged leader values, extra fields, a false "not found" and leader errors, and rejects a leader whose value is within tolerance but on the other side of the jump limit or of the confirm/replace line, or that parks a value other than the one the validator observed (the 120 / 121 / 122 case above), while tolerance still applies to accepted values (`vm.run_validator`)
+* **baseline**: a leader reading within tolerance but with another baseline is rejected, and the next jump check starts from the agreed baseline, not from the published value
 * LLM mode, found and not found
 * owner-only parameter changes, and a pending jump cleared by a source change
 
@@ -97,7 +100,8 @@ The contract tests cover:
 ## Design notes and limits
 
 * Feeds are public infrastructure. Anyone can pay for an update, and the rate limit protects the feed from spam.
-* `tolerance_bps` should be larger than the source's normal movement between two renders, and smaller than a meaningful change. For slow pages (statistics, levels), 10–50 bps is a good range. For live prices, 50–200 bps.
+* Validators may read a slightly different value than the published one (within the tolerance), but never a different baseline (`baseline` in `get_feed`).
+* `tolerance_bps` should be several times larger than the source's normal movement between two renders, and smaller than a meaningful change. For slow pages (statistics, levels), 10–50 bps is a good range. For live prices, 50–200 bps.
 * The jump guard trades latency for safety. A real crash needs a second update to show up. Consumers that need the raw latest observation can read `pending_value`.
 * `min_interval_s` uses the transaction's datetime from `gl.message_raw`.
 
